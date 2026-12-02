@@ -53,7 +53,7 @@ set ip_repos [list]
 {% for sidx in range(num_stages) %}
 set stage{{ sidx }}_ip_dir [file normalize "$root_dir/stage{{ sidx }}/ip_export/stage{{ sidx }}_ip"]
 if {![file exists $stage{{ sidx }}_ip_dir]} {
-    puts "[Error] Stage {{ sidx }} IP not found: $stage{{ sidx }}_ip_dir"
+    puts "\[Error\] Stage {{ sidx }} IP not found: $stage{{ sidx }}_ip_dir"
     exit 1
 }
 lappend ip_repos $stage{{ sidx }}_ip_dir

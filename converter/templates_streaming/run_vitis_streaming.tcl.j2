@@ -23,7 +23,7 @@ set proj_name "streaming"
 # Auto-detect XSA
 set xsa_candidates [glob -nocomplain -directory $proj_dir vivado_*_streaming_zcu104/*.xsa]
 if {[llength $xsa_candidates] == 0} {
-    puts "[Error] No streaming .xsa file found"
+    puts "\[Error\] No streaming .xsa file found"
     exit 1
 }
 set xsa_path [lindex $xsa_candidates end]
