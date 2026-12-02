@@ -56,7 +56,6 @@ All options can be given on the command line or in the TOML `[codegen]` section 
 | `--config` | `S` \| `SP` \| `SQ` \| `SPQ` | `S` baseline; `+P` HLS pragmas; `+Q` quantization. `SPQ` = full. |
 | `--quant` | `qat_ft` \| `qat` \| `ptq` | Quantization method (`qat_ft`, QAT fine-tuning from a float model, is the default and most accurate). |
 | `--quant-bits` | `2`–`16` (default `8`) | Weight/activation bit width. `4` and `8` are validated; above `8` is accepted with a warning. |
-| `--force-quant-bits` | (flag) | Export a QAT checkpoint at a `--quant-bits` other than the one it was trained at, quantizing with PTQ (otherwise an error). |
 | `--unroll` | `ck` \| `ic` | `ck`: convolution kernel unrolling (kernel loops + weight partitioning). `ic`: also unrolls input channels; faster, uses more memory. |
 | `--sparse` | (flag) or `sp` | Spike-driven sparsity in FC layers. |
 | `--backend` | `vitis` \| `bambu` | HLS backend (default `vitis`; `bambu` is open-source). |
@@ -76,6 +75,7 @@ All options can be given on the command line or in the TOML `[codegen]` section 
 | `--pack-spikes` | Read all input spikes of a pixel as one word in conv layers (SPQ). |
 | `--conv-parallel-max N` | Largest IC×K×K per conv layer for `--unroll ic` (default 144). |
 | `--pretrained <ckpt>` | Start from an existing FP32 checkpoint (config route). |
+| `--force-quant-bits` | Export a QAT checkpoint at a `--quant-bits` other than the trained one, with PTQ (otherwise an error). |
 | `--project <name>` | Write the output to a separate project directory. |
 | `--input-shape C,H,W` | Input shape, required for Conv2d models on the custom route. |
 | `--input-is-binary` | Treat the input as binary spikes (custom route, rate-coded input only). |
