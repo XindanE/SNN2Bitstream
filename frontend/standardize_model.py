@@ -15,6 +15,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import sys
+import copy
 import torch
 import torch.nn as nn
 from collections import OrderedDict
@@ -45,6 +46,85 @@ def _is_lif(m):
         return False
     return True
 
+_ORDERED_TYPES = (nn.Conv2d, nn.AvgPool2d, nn.MaxPool2d, nn.Linear, nn.BatchNorm2d)
+
+
+def _is_ordered_layer(m):
+    return isinstance(m, _ORDERED_TYPES) or _is_lif(m)
+
+
+def _dummy_inputs(model, input_shape):
+    """Dummy inputs to try: [1, 1, ...] (time-major), then [1, ...] (time loop inside forward)."""
+    if input_shape is not None:
+        shapes = [tuple(input_shape)]
+    else:
+        dims = []
+        for m in model.modules():
+            if isinstance(m, nn.Linear) and m.in_features not in dims:
+                dims.append(m.in_features)
+        shapes = [(d,) for d in dims]
+    for shape in shapes:
+        yield torch.zeros(1, 1, *shape)
+        yield torch.zeros(1, *shape)
+
+
+def forward_layer_order(model, input_shape):
+    """Layers in the order forward() calls them (one dummy step), or None if that order cannot be traced."""
+    names = {id(m): n for n, m in model.named_modules()}
+    registered = [m for m in model.modules() if _is_ordered_layer(m)]
+    if not registered:
+        return None
+    probe = copy.deepcopy(model).eval()
+    probe_layers = [m for m in probe.modules() if _is_ordered_layer(m)]
+    position = {id(m): i for i, m in enumerate(probe_layers)}
+
+    calls = []
+    hooks = [m.register_forward_pre_hook(lambda mod, inp: calls.append(position[id(mod)]))
+             for m in probe_layers]
+    reason = "no dummy input of the expected shape runs forward()"
+    order = None
+    try:
+        for x in _dummy_inputs(model, input_shape):
+            calls.clear()
+            try:
+                with torch.no_grad():
+                    probe(x)
+            except Exception as e:
+                reason = f"forward() fails on a dummy input: {type(e).__name__}: {e}"
+                continue
+            if not calls:
+                continue
+            seq = list(dict.fromkeys(calls))
+            reps = len(calls) // len(seq)
+            if calls != seq * reps:
+                reason = "a layer is called at more than one place in forward()"
+                break
+            order = seq
+            break
+    finally:
+        for h in hooks:
+            h.remove()
+    if order is None:
+        print(f"[Warn] Cannot trace the layer order from forward() ({reason}); "
+              f"using the order the layers are created in __init__. Check the layer list below.")
+        return None
+
+    def parent(i):
+        return names[id(registered[i])].rpartition(".")[0]
+
+    called = set(order)
+    result = []
+    for i in order:
+        result.append(i)
+        if isinstance(registered[i], nn.BatchNorm2d):
+            result += [j for j in range(len(registered)) if j not in called and j not in result
+                       and isinstance(registered[j], nn.BatchNorm2d) and parent(j) == parent(i)]
+    skipped = [names[id(registered[j])] for j in range(len(registered)) if j not in result]
+    if skipped:
+        print(f"[Warn] forward() does not call {', '.join(skipped)}; left out of the exported network")
+    return [registered[i] for i in result]
+
+
 def _apply_bn_fold_conv(conv, bns):
     """Fold one or more BatchNorm2d modules into a Conv2d weight/bias in-place."""
     eps = 1e-5
@@ -73,8 +153,8 @@ def _apply_bn_fold_conv(conv, bns):
         conv.bias = nn.Parameter((-mean) * scale + beta_bn)
 
 
-def _fold_bn_into_model(model):
-    """Walk model modules and fold all BatchNorm2d layers into preceding Conv2d in-place."""
+def _fold_bn_into_model(model, modules=None):
+    """Walk model modules (or the given forward-ordered list) and fold all BatchNorm2d layers into preceding Conv2d in-place."""
     prev_conv = None
     pending_bns = []
     folded_count = 0
@@ -92,7 +172,7 @@ def _fold_bn_into_model(model):
                       f"(BN={pending_bns[0].num_features}, Conv out_ch={prev_conv.out_channels})")
         pending_bns.clear()
 
-    for m in model.modules():
+    for m in (model.modules() if modules is None else modules):
         if isinstance(m, nn.Conv2d):
             _try_fold()
             prev_conv = m
@@ -111,10 +191,11 @@ def _fold_bn_into_model(model):
     return folded_count
 
 
-def standardize_state_dict(model, input_shape):
+def standardize_state_dict(model, input_shape, modules=None):
     """Walk model modules and produce a standardized state_dict + layer_defs list.
 
     input_shape: (C, H, W) for CSNN models; None for FCN models.
+    modules: forward-ordered layers; None walks model.modules().
     Returns (state_dict, layer_defs).
     """
     # Template models (CSNNNet) build self.layer_defs in __init__ with correct spatial tracking. Re-deriving via model.modules() is wrong: pool_layers are registered before conv_layers, so traversal visits pools first and corrupts cur_h/cur_w before conv dims are computed. Use the pre-built layer_defs and already-standardized keys.
@@ -128,8 +209,9 @@ def standardize_state_dict(model, input_shape):
     layer_defs = []
 
     # Pre-scan: count Linear and LIF modules to identify the last of each.
-    num_linears = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
-    num_lifs    = sum(1 for m in model.modules() if _is_lif(m))
+    layers = list(model.modules()) if modules is None else modules
+    num_linears = sum(1 for m in layers if isinstance(m, nn.Linear))
+    num_lifs    = sum(1 for m in layers if _is_lif(m))
 
     if input_shape is not None:
         cur_c, cur_h, cur_w = input_shape
@@ -150,7 +232,7 @@ def standardize_state_dict(model, input_shape):
     in_fc_phase      = False
     expect_pointwise = False
 
-    for m in model.modules():
+    for m in layers:
 
         # Conv2d
         # out = (in + 2*padding - kernel) // stride + 1
@@ -390,15 +472,23 @@ def standardize_checkpoint(model_class_path, ckpt_path, out_path,
     structure = detect_structure(model)
     print(f"[Info] Detected structure: {structure}")
 
-    if structure["has_conv"]:
-        if input_shape is None:
-            raise ValueError(
-                "Model has Conv2d layers but input_shape was not provided. "
-                "Pass input_shape as (C, H, W), e.g. (2, 34, 34)."
-            )
-        _fold_bn_into_model(model)
+    if structure["has_conv"] and input_shape is None:
+        raise ValueError(
+            "Model has Conv2d layers but input_shape was not provided. "
+            "Pass input_shape as (C, H, W), e.g. (2, 34, 34)."
+        )
 
-    state_dict, layer_defs = standardize_state_dict(model, input_shape)
+    modules = None
+    if not getattr(model, "layer_defs", None):
+        modules = forward_layer_order(model, input_shape)
+        registered = [m for m in model.modules() if _is_ordered_layer(m)]
+        if modules is not None and [id(m) for m in modules] != [id(m) for m in registered]:
+            print("[Info] Layers are read in forward() order, which differs from their order in __init__")
+
+    if structure["has_conv"]:
+        _fold_bn_into_model(model, modules)
+
+    state_dict, layer_defs = standardize_state_dict(model, input_shape, modules)
 
     print(f"[Info] layer_defs ({len(layer_defs)} layers):")
     for i, ld in enumerate(layer_defs):
