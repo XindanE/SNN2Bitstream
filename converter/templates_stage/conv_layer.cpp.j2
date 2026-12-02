@@ -15,6 +15,52 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 -#}
+{% macro banked_window() %}
+                // bank (bh, bw) holds tap ((bh - oh*S) mod K, (bw - ow*S) mod K)
+                const int bh0 = (oh * S) % K;
+                const int rh0 = (oh * S) / K;
+                const int bw0 = (ow * S) % K;
+                const int rw0 = (ow * S) / K;
+{% if use_fixed and input_is_spike %}
+                spike_t bank_val[IC][K][K];
+                spike_t row_rot[IC][K][K];
+                spike_t win[IC][K][K];
+{% else %}
+                data_t bank_val[IC][K][K];
+                data_t row_rot[IC][K][K];
+                data_t win[IC][K][K];
+{% endif %}
+#pragma HLS ARRAY_PARTITION variable=bank_val complete dim=0
+#pragma HLS ARRAY_PARTITION variable=row_rot complete dim=0
+#pragma HLS ARRAY_PARTITION variable=win complete dim=0
+                // one read per bank, then rotate into kernel order
+                for (int ic = 0; ic < IC; ic++) {
+#pragma HLS UNROLL
+                    for (int bh = 0; bh < K; bh++) {
+#pragma HLS UNROLL
+                        for (int bw = 0; bw < K; bw++) {
+#pragma HLS UNROLL
+                            bank_val[ic][bh][bw] = local_in[ic][bh][bw][bh < bh0 ? rh0 + 1 : rh0][bw < bw0 ? rw0 + 1 : rw0];
+                        }
+                    }
+                    for (int kh = 0; kh < K; kh++) {
+#pragma HLS UNROLL
+                        const int bh = (bh0 + kh < K) ? bh0 + kh : bh0 + kh - K;
+                        for (int bw = 0; bw < K; bw++) {
+#pragma HLS UNROLL
+                            row_rot[ic][kh][bw] = bank_val[ic][bh][bw];
+                        }
+                    }
+                    for (int kh = 0; kh < K; kh++) {
+#pragma HLS UNROLL
+                        for (int kw = 0; kw < K; kw++) {
+#pragma HLS UNROLL
+                            const int bw = (bw0 + kw < K) ? bw0 + kw : bw0 + kw - K;
+                            win[ic][kh][kw] = row_rot[ic][kh][bw];
+                        }
+                    }
+                }
+{% endmacro %}
 // Convolutional Layer {{ index }}
 #include "conv_layer{{ index }}.h"
 #include "weights{{ layer.pair_idx }}.h"
@@ -145,22 +191,35 @@ void conv_layer{{ index }}(
         local_packed[ph][pw] = prev | (bit << ic);
     }
 {% elif input_buffer == "banked" %}
-    // per channel, K x K banks
+    // padded (ph, pw) -> bank [ph % K][pw % K], index [ph / K][pw / K]; static: border stays 0
+    const int PH = IH + 2 * P;
+    const int PW = IW + 2 * P;
+    const int RH = (PH + K - 1) / K;
+    const int RW = (PW + K - 1) / K;
 {% if use_fixed and input_is_spike %}
-    spike_t local_in[IC][IH][IW];
+    static spike_t local_in[IC][K][K][RH][RW];
 {% else %}
-    data_t local_in[IC][IH][IW];
+    static data_t local_in[IC][K][K][RH][RW];
 {% endif %}
 #pragma HLS ARRAY_PARTITION variable=local_in complete dim=1
-#pragma HLS ARRAY_PARTITION variable=local_in cyclic factor={{ layer.kernel_size }} dim=2
-#pragma HLS ARRAY_PARTITION variable=local_in cyclic factor={{ layer.kernel_size }} dim=3
-    CONV{{ index }}_LOAD_IN: for (int i = 0; i < IC * IH * IW; i++) {
+#pragma HLS ARRAY_PARTITION variable=local_in complete dim=2
+#pragma HLS ARRAY_PARTITION variable=local_in complete dim=3
+    CONV{{ index }}_LOAD_IN: for (int ic = 0; ic < IC; ic++) {
+        for (int ih = 0; ih < IH; ih++) {
+            const int bh = (ih + P) % K;
+            const int rh = (ih + P) / K;
+            int bw = P % K;
+            int rw = P / K;
+            for (int iw = 0; iw < IW; iw++) {
 #pragma HLS PIPELINE II=1
 {% if use_fixed and input_is_spike %}
-        local_in[i / (IH * IW)][(i / IW) % IH][i % IW] = in[i];
+                local_in[ic][bh][bw][rh][rw] = (spike_t)in[(ic * IH + ih) * IW + iw];
 {% else %}
-        local_in[i / (IH * IW)][(i / IW) % IH][i % IW] = (data_t)in[i];
+                local_in[ic][bh][bw][rh][rw] = (data_t)in[(ic * IH + ih) * IW + iw];
 {% endif %}
+                if (bw == K - 1) { bw = 0; rw++; } else { bw++; }
+            }
+        }
     }
 {% elif conv_partition_factor > 0 %}
     // Local input copy for read bandwidth. Partition factor={{ conv_partition_factor }} is auto-capped for LUTRAM safety.
@@ -215,6 +274,25 @@ void conv_layer{{ index }}(
                 }
             }
 {% else %}
+{% if input_buffer == "banked" %}
+{{ banked_window() }}
+            for (int ic = 0; ic < IC; ic++) {
+                for (int kh = 0; kh < K; kh++) {
+#pragma HLS UNROLL
+                    for (int kw = 0; kw < K; kw++) {
+#pragma HLS UNROLL
+                        for (int oc = 0; oc < {{ layer.oc_factor }}; oc++) {
+#pragma HLS UNROLL
+{% if input_is_spike %}
+                            lane_acc[oc] += win[ic][kh][kw] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
+{% else %}
+                            lane_acc[oc] += (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] * (acc_t)win[ic][kh][kw];
+{% endif %}
+                        }
+                    }
+                }
+            }
+{% else %}
             for (int ic = 0; ic < IC; ic++) {
                 for (int kh = 0; kh < K; kh++) {
 #pragma HLS UNROLL
@@ -223,18 +301,10 @@ void conv_layer{{ index }}(
                         int ih = oh * S - P + kh;
                         int iw = ow * S - P + kw;
                         if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
-{% if input_buffer != "banked" %}
                             int in_idx = ic * IH * IW + ih * IW + iw;
-{% endif %}
                             for (int oc = 0; oc < {{ layer.oc_factor }}; oc++) {
 #pragma HLS UNROLL
-{% if input_buffer == "banked" %}
-{% if input_is_spike %}
-                                lane_acc[oc] += local_in[ic][ih][iw] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
-{% else %}
-                                lane_acc[oc] += (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] * (acc_t)local_in[ic][ih][iw];
-{% endif %}
-{% elif conv_partition_factor > 0 %}
+{% if conv_partition_factor > 0 %}
 {% if input_is_spike %}
                                 lane_acc[oc] += local_in[in_idx] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
 {% else %}
@@ -252,6 +322,7 @@ void conv_layer{{ index }}(
                     }
                 }
             }
+{% endif %}
 {% endif %}
 
             WRITE_LANES{{ index }}: for (int oc = 0; oc < {{ layer.oc_factor }}; oc++) {
@@ -292,6 +363,19 @@ void conv_layer{{ index }}(
                         }
                     }
                 }
+{% elif input_buffer == "banked" %}
+{{ banked_window() }}
+                for (int ic = 0; ic < IC; ic++) {
+                    for (int kh = 0; kh < K; kh++) {
+                        for (int kw = 0; kw < K; kw++) {
+{% if input_is_spike %}
+                            acc += win[ic][kh][kw] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
+{% else %}
+                            acc += (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] * (acc_t)win[ic][kh][kw];
+{% endif %}
+                        }
+                    }
+                }
 {% else %}
                 for (int ic = 0; ic < IC; ic++) {
                     for (int kh = 0; kh < K; kh++) {
@@ -305,16 +389,8 @@ void conv_layer{{ index }}(
                             int ih = oh * S - P + kh;
                             int iw = ow * S - P + kw;
                             if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
-{% if input_buffer != "banked" %}
                                 int in_idx = ic * IH * IW + ih * IW + iw;
-{% endif %}
-{% if input_buffer == "banked" %}
-{% if input_is_spike %}
-                                acc += local_in[ic][ih][iw] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
-{% else %}
-                                acc += (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] * (acc_t)local_in[ic][ih][iw];
-{% endif %}
-{% elif conv_partition_factor > 0 %}
+{% if conv_partition_factor > 0 %}
 {% if input_is_spike %}
                                 acc += local_in[in_idx] ? (acc_t)weights{{ layer.pair_idx }}[oc][ic][kh][kw] : (acc_t)0;
 {% else %}
