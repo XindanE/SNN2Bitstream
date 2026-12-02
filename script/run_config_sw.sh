@@ -55,6 +55,7 @@ FC_OUT_PARALLEL_FLAG="" # --fc-out-parallel: outputs per cycle in fused streamin
 SD_ENC_FLAG=""         # SD test-data encoding label for SD_DATA_DIR (count/spike/rate/repeat)
 USER_PROJECT=""        # Project name override for A/B experiments
 QUANT_BITS=""          # Quantization bit width (default: 8)
+FORCE_QUANT_BITS_FLAG="" # Export a QAT checkpoint at another bit width (PTQ)
 STREAMING_FLAG=""      # --streaming: generate per-stage streaming HLS projects
 CONV_OC_FACTOR_FLAG="" # --conv-oc-factor: OC unroll mode (auto/0/N) for Conv2d
 DATA_WIDTH_FLAG=""     # --data-width: data_t width override (avoids the default 32-bit upgrade)
@@ -146,6 +147,10 @@ while [ "$#" -gt 0 ]; do
         --max-samples)
             MAX_SAMPLES="$2"
             shift 2
+            ;;
+        --force-quant-bits)
+            FORCE_QUANT_BITS_FLAG="--force-quant-bits"
+            shift
             ;;
         --quant-bits)
             QUANT_BITS="$2"
@@ -603,7 +608,7 @@ ENCODING_FLAG=""
 
 run_logged python3 frontend/export_ir.py "$CKPT_PTH" \
     --timesteps "$TIMESTEPS" --out-dir "$IR_DIR" \
-    --quant-mode "$QUANT_MODE" $QAT_FLAG $QUANT_BITS_ARG \
+    --quant-mode "$QUANT_MODE" $QAT_FLAG $QUANT_BITS_ARG $FORCE_QUANT_BITS_FLAG \
     --dataset-kind "$DATASET_KIND" $IS_BINARY_FLAG $ENCODING_FLAG
 
 if [[ ! -f "$IR_DIR/ir.json" ]]; then

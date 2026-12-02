@@ -190,17 +190,29 @@ def _fold_bn_into_weights(sd):
 
 
 def _quantize_and_save(tensor, out_path, row_dim, quant_bits, symmetric,
-                       use_qat, qat_scales, qat_prefix, suffix, cal_data=None):
+                       use_qat, qat_scales, qat_prefix, suffix, cal_data=None, qat_bits=None,
+                       force_quant_bits=False):
     """Quantize tensor and save as CSV. Returns quant_info dict, or None if not quantizing.
 
     row_dim: number of rows in the saved CSV (tensor is reshaped to [row_dim, -1]).
+    qat_bits: bit width the QAT scale was trained at (None: unknown, reused unchecked).
     """
     if not quant_bits:
         np.savetxt(out_path, tensor.numpy().reshape(row_dim, -1), delimiter=",", fmt="%.6f")
         return None
 
     scale_key = f"{qat_prefix}_{suffix}_scale"
-    if use_qat and qat_scales and scale_key in qat_scales:
+    use_qat_scale = use_qat and qat_scales and scale_key in qat_scales
+    if use_qat_scale:
+        trained_bits = qat_scales.get(f"{qat_prefix}_{suffix}_bits", qat_bits)
+        if trained_bits is not None and int(trained_bits) != quant_bits:
+            if not force_quant_bits:
+                raise SystemExit(f"Error: [{qat_prefix}] {suffix}: QAT scale was trained at {trained_bits} bits, "
+                                 f"export asks for {quant_bits} bits. Export at {trained_bits} bits, retrain QAT at "
+                                 f"{quant_bits} bits, or pass --force-quant-bits to quantize with PTQ.")
+            print(f"[Warn] [{qat_prefix}] {suffix}: {trained_bits}-bit QAT scale not used at {quant_bits} bits, PTQ instead")
+            use_qat_scale = False
+    if use_qat_scale:
         scale = qat_scales[scale_key]
         zero_point    = qat_scales.get(f"{qat_prefix}_{suffix}_zero_point", 0)
         qmin  = -(2**(quant_bits-1)) if symmetric else 0
@@ -221,7 +233,8 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
                             quant_bits=None, quant_mode="none", fixed_width=32, fixed_int=16,
                             use_qat=False, qat_scales=None,
                             input_fixed_width=16, input_fixed_int=None, encoding="repeat",
-                            input_is_binary=False, training_method=None):
+                            input_is_binary=False, training_method=None, qat_bits=None,
+                            force_quant_bits=False):
     """Export IR JSON + CSV weight files from a standardized state_dict.
     """
     os.makedirs(out_dir, exist_ok=True)
@@ -248,6 +261,7 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
 
         # Per-layer weight bitwidth (mixed precision); falls back to the global quant_bits, stays None in float mode. Honored on the PTQ path only; QAT uses scales trained at the global bit width.
         layer_bits = (ldef.get("bitwidth") or quant_bits) if quant_bits else quant_bits
+        layer_qat_bits = ldef.get("bitwidth") or qat_bits
 
         match ltype:
 
@@ -260,7 +274,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
 
                 w_file  = f"{tag}_weight.csv"
                 quant_w = _quantize_and_save(w, os.path.join(out_dir, w_file), ch,
-                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix, "weight")
+                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix, "weight",
+                                             qat_bits=layer_qat_bits,
+                                             force_quant_bits=force_quant_bits)
                 layer = {
                     "type":        "DepthwiseConv2d",
                     "name":        tag,
@@ -281,7 +297,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
                 if b is not None:
                     b_file  = f"{tag}_bias.csv"
                     quant_b = _quantize_and_save(b, os.path.join(out_dir, b_file), 1,
-                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix, "bias")
+                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix, "bias",
+                                                 qat_bits=layer_qat_bits,
+                                                 force_quant_bits=force_quant_bits)
                     layer["bias"] = b_file
                     if quant_b:
                         layer["quant_bias"] = quant_b
@@ -309,7 +327,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
 
                 w_file  = f"{tag}_weight.csv"
                 quant_w = _quantize_and_save(w, os.path.join(out_dir, w_file), out_ch,
-                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix, "weight")
+                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix, "weight",
+                                             qat_bits=layer_qat_bits,
+                                             force_quant_bits=force_quant_bits)
                 layer = {
                     "type":        "Conv2d",
                     "name":        tag,
@@ -331,7 +351,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
                 if b is not None:
                     b_file  = f"{tag}_bias.csv"
                     quant_b = _quantize_and_save(b, os.path.join(out_dir, b_file), 1,
-                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix, "bias")
+                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix, "bias",
+                                                 qat_bits=layer_qat_bits,
+                                                 force_quant_bits=force_quant_bits)
                     layer["bias"] = b_file
                     if quant_b:
                         layer["quant_bias"] = quant_b
@@ -388,7 +410,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
 
                 w_file  = f"{lname}_weight.csv"
                 quant_w = _quantize_and_save(w, os.path.join(out_dir, w_file), out_dim_fc,
-                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix_eff, "weight")
+                                             layer_bits, True, use_qat_scales, qat_scales, quant_prefix_eff, "weight",
+                                             qat_bits=layer_qat_bits,
+                                             force_quant_bits=force_quant_bits)
                 layer = {
                     "type":    "Linear",
                     "name":    lname,
@@ -403,7 +427,9 @@ def export_ir_from_state_dict(sd, timesteps, out_dir, layer_defs, input_dim, out
                 if b is not None:
                     b_file  = f"{lname}_bias.csv"
                     quant_b = _quantize_and_save(b, os.path.join(out_dir, b_file), 1,
-                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix_eff, "bias")
+                                                 layer_bits, False, use_qat_scales, qat_scales, quant_prefix_eff, "bias",
+                                                 qat_bits=layer_qat_bits,
+                                                 force_quant_bits=force_quant_bits)
                     layer["bias"] = b_file
                     if quant_b:
                         layer["quant_bias"] = quant_b
@@ -519,7 +545,7 @@ def export_ir_from_pth(pth_path, timesteps, out_dir,
                         quant_bits=None, quant_mode="none", fixed_width=32, fixed_int=16,
                         use_qat=False,
                         input_fixed_width=16, input_fixed_int=None, encoding_override=None,
-                        input_is_binary_override=None):
+                        input_is_binary_override=None, force_quant_bits=False):
     """Load a standardized .pth checkpoint and call export_ir_from_state_dict."""
     checkpoint = torch.load(pth_path, map_location="cpu")
 
@@ -548,6 +574,12 @@ def export_ir_from_pth(pth_path, timesteps, out_dir,
     elif not input_is_binary and encoding == "rate":
         input_is_binary = True
         print("[Info] input_is_binary derived True from encoding='rate' (legacy checkpoint, no field)")
+
+    train_timesteps = training_meta.get("timesteps")
+    if (train_timesteps and int(train_timesteps) != timesteps and encoding == "temporal"
+            and not input_is_binary):
+        print(f"[Warn] Checkpoint was trained with T={train_timesteps}, export uses T={timesteps}: "
+              f"per-timestep event counts differ from training, so accuracy may drop")
 
     if layer_defs is None:
         raise ValueError(
@@ -587,6 +619,15 @@ def export_ir_from_pth(pth_path, timesteps, out_dir,
         use_qat = True
         print(f"[Info] Auto-detected QAT from checkpoint metadata")
 
+    qat_bits = training_meta.get("qat_bits")
+    if use_qat and quant_bits and qat_scales and qat_bits is not None:
+        if quant_bits != qat_bits and any(not ld.get("bitwidth") for ld in layer_defs
+                                          if ld["type"] in ("Linear", "Conv2d", "DepthwiseConv2d")):
+            if not force_quant_bits:
+                raise SystemExit(f"Error: checkpoint was trained with {qat_bits}-bit QAT, export asks for "
+                                 f"{quant_bits} bits. Export with --quant-bits {qat_bits}, retrain QAT at "
+                                 f"{quant_bits} bits, or pass --force-quant-bits to quantize with PTQ.")
+
     if qat_scales:
         print(f"[Info] Found {len(qat_scales)} QAT scales in checkpoint")
 
@@ -608,6 +649,8 @@ def export_ir_from_pth(pth_path, timesteps, out_dir,
         input_fixed_width=input_fixed_width,
         input_fixed_int=input_fixed_int,
         training_method=training_meta.get("training_method") if training_meta else None,
+        qat_bits=qat_bits,
+        force_quant_bits=force_quant_bits,
         encoding=encoding,
         input_is_binary=input_is_binary,
     )
@@ -668,6 +711,8 @@ def main():
                              "count/graded. auto: use the checkpoint's data-detected field (rate encoding "
                              "→ binary). true/false: force it; pass true when the training toml declared a "
                              "spike/binarized input but the checkpoint predates the input_is_binary field.")
+    parser.add_argument("--force-quant-bits", action="store_true",
+                        help="Export a QAT checkpoint at a bit width other than the trained one, with PTQ")
     args = parser.parse_args()
 
     if not os.path.isfile(args.pth_path):
@@ -713,6 +758,7 @@ def main():
         input_fixed_int=args.input_fixed_int,
         encoding_override=encoding_override,
         input_is_binary_override={"auto": None, "true": True, "false": False}[args.input_is_binary],
+        force_quant_bits=args.force_quant_bits,
     )
 
     if args.dataset_kind:

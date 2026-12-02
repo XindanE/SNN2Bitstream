@@ -188,6 +188,7 @@ def _extract_qat_layer_scales(layer, prefix, qat_scales):
     qat_scales[f"{prefix}_weight_scale"] = w_scale
     qat_scales[f"{prefix}_weight_symmetric"] = True
     qat_scales[f"{prefix}_weight_zero_point"] = 0
+    qat_scales[f"{prefix}_weight_bits"] = layer.weight_quantizer.bit_width
     if layer.bias_quantizer is not None:
         b_scale = layer.bias_quantizer.ema_scale.item()
         b_min = layer.bias_quantizer.ema_min.item()
@@ -195,6 +196,7 @@ def _extract_qat_layer_scales(layer, prefix, qat_scales):
         qat_scales[f"{prefix}_bias_scale"] = b_scale
         qat_scales[f"{prefix}_bias_symmetric"] = False
         qat_scales[f"{prefix}_bias_zero_point"] = bias_zero_point
+        qat_scales[f"{prefix}_bias_bits"] = layer.bias_quantizer.bit_width
 
 
 def extract_qat_scales(model):

@@ -506,6 +506,8 @@ def main(config_path, use_qat=False, pretrained_path=None):
             "pretrain_epochs": pretrain_epochs,
             "model_kind": kind,
             "training_method": training_method,
+            "qat_bits": qat_bit_width if use_qat else None,
+            "timesteps": timesteps,
             "final_train_acc": training_history[-1]["train_acc"] if training_history else None,
             "final_test_acc": training_history[-1]["test_acc"] if training_history else None,
             "best_test_acc": max(h["test_acc"] for h in training_history) if training_history else None,
