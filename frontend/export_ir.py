@@ -54,6 +54,24 @@ def derive_type_config(min_val, max_val, is_integer, is_signed, frac_bits=8):
         return {"type_class": "fixed", "width": i + frac_bits, "int": i}
     
 
+def input_type_from_stats(stats, default_width=16, default_int=8):
+    """Signed ap_fixed input type wide enough for the input range recorded at training.
+
+    Only widens, and only when the recorded range does not fit the default. The widened type gets one
+    integer bit of headroom, because the range is profiled on a subset of the training data; values
+    beyond it still saturate (AP_SAT). Integer inputs (event counts) keep the default total width,
+    since they need no fraction bits. Returns (width, int_bits).
+    """
+    abs_max = max(abs(float(stats["min"])), abs(float(stats["max"])))
+    bits = math.ceil(math.log2(abs_max + 1)) + 1  # +1 sign bit
+    if bits <= default_int:
+        return default_width, default_int
+    needed = bits + 1  # +1 headroom
+    if stats.get("is_integer"):
+        return max(default_width, needed), needed
+    return needed + (default_width - default_int), needed
+
+
 def calculate_scale_bits(min_scale, safety_margin=2):
     """Return (total_width, int_width, frac_bits) needed to represent a quantization scale value."""
     if min_scale <= 0 or min_scale >= 1.0:
@@ -586,6 +604,19 @@ def export_ir_from_pth(pth_path, timesteps, out_dir,
             "Checkpoint does not contain 'layer_defs'. "
             "Run standardize_model.py first to produce a standardized checkpoint."
         )
+
+    input_stats = checkpoint.get("input_data_stats") if isinstance(checkpoint, dict) else None
+    if input_fixed_int is None and input_stats and not input_is_binary:
+        stats = dict(input_stats)
+        if train_timesteps and encoding == "temporal" and int(train_timesteps) > timesteps:
+            # fewer, longer time bins hold more events each
+            factor = int(train_timesteps) / timesteps
+            stats["min"], stats["max"] = float(stats["min"]) * factor, float(stats["max"]) * factor
+        width, int_bits = input_type_from_stats(stats, input_fixed_width)
+        if int_bits > 8:
+            input_fixed_width, input_fixed_int = width, int_bits
+            print(f"[Info] Input values reach {float(stats['max']):g} in training data: input type "
+                  f"widened to ap_fixed<{width},{int_bits}> (default <16,8> saturates at 127)")
 
     # Recover input_dim from layer_defs and weight shapes.
     has_conv = any(ld["type"] in ("Conv2d", "DepthwiseConv2d") for ld in layer_defs)
