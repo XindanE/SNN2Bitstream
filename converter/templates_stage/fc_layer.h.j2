@@ -15,6 +15,8 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 -#}
+{# input type of this layer: data_wide_t when the input range exceeds data_t #}
+{% set in_t = "data_wide_t" if (use_fixed and layer.input_wide_type is defined and layer.input_wide_type) else "data_t" %}
 #ifndef FC_LAYER{{ index }}_H
 #define FC_LAYER{{ index }}_H
 
@@ -24,11 +26,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 #include <ap_int.h>
 typedef ap_fixed<{{ fixed_config.width }}, {{ fixed_config.int }}, AP_TRN, AP_SAT> data_t;
 typedef ap_ufixed<16, 1, AP_TRN, AP_SAT> data_narrow_t;
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef {{ layer.input_wide_type }} data_wide_t;
+{% endif %}
 typedef ap_uint<1> spike_t;
 #else
 #include <stdint.h>
 typedef float data_t;
 typedef float data_narrow_t;
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef float data_wide_t;
+{% endif %}
 typedef uint8_t spike_t;
 #endif
 {% else %}
@@ -43,7 +51,7 @@ void fc_layer{{ index }}(
 {% elif use_fixed and layer.input_is_narrow_data is defined and layer.input_is_narrow_data %}
     const data_narrow_t in[{{ layer.prev_out_dim }}]
 {% else %}
-    const data_t in[{{ layer.prev_out_dim }}]
+    const {{ in_t }} in[{{ layer.prev_out_dim }}]
 {% endif %}
 );
 

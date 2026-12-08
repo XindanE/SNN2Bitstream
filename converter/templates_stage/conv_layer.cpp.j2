@@ -15,6 +15,8 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 -#}
+{# input type of this layer: data_wide_t when the input range exceeds data_t #}
+{% set in_t = "data_wide_t" if (use_fixed and layer.input_wide_type is defined and layer.input_wide_type) else "data_t" %}
 {% macro banked_window() %}
                 // bank (bh, bw) holds tap ((bh - oh*S) mod K, (bw - ow*S) mod K)
                 const int bh0 = (oh * S) % K;
@@ -26,9 +28,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
                 spike_t row_rot[IC][K][K];
                 spike_t win[IC][K][K];
 {% else %}
-                data_t bank_val[IC][K][K];
-                data_t row_rot[IC][K][K];
-                data_t win[IC][K][K];
+                {{ in_t }} bank_val[IC][K][K];
+                {{ in_t }} row_rot[IC][K][K];
+                {{ in_t }} win[IC][K][K];
 {% endif %}
 #pragma HLS ARRAY_PARTITION variable=bank_val complete dim=0
 #pragma HLS ARRAY_PARTITION variable=row_rot complete dim=0
@@ -75,6 +77,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 #include <ap_fixed.h>
 typedef ap_fixed<{{ fixed_config.width }}, {{ fixed_config.int }}, AP_TRN, AP_SAT> data_t;
 typedef ap_ufixed<16, 1, AP_TRN, AP_SAT> data_narrow_t;  // pooled-spike activations in [0,1]
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef {{ layer.input_wide_type }} data_wide_t;
+{% endif %}
 typedef ap_uint<1> spike_t;
 {% if quant_weight %}
 typedef ap_int<{{ quant_weight.bit_width }}> w_t;
@@ -89,6 +94,9 @@ typedef ap_fixed<{{ layer.acc_width|default(fixed_config.width * 2) }}, {{ layer
 #else
 typedef float data_t;
 typedef float data_narrow_t;
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef float data_wide_t;
+{% endif %}
 typedef uint8_t spike_t;
 {% if quant_weight %}
 typedef int32_t w_t;
@@ -126,7 +134,7 @@ void conv_layer{{ index }}(
 {% elif use_fixed and layer.input_is_narrow_data is defined and layer.input_is_narrow_data %}
     const data_narrow_t in[{{ layer.in_ch * layer.in_h * layer.in_w }}]
 {% else %}
-    const data_t in[{{ layer.in_ch * layer.in_h * layer.in_w }}]
+    const {{ in_t }} in[{{ layer.in_ch * layer.in_h * layer.in_w }}]
 {% endif %}
 ) {
 #pragma HLS INLINE off
@@ -199,7 +207,7 @@ void conv_layer{{ index }}(
 {% if use_fixed and input_is_spike %}
     static spike_t local_in[IC][K][K][RH][RW];
 {% else %}
-    static data_t local_in[IC][K][K][RH][RW];
+    static {{ in_t }} local_in[IC][K][K][RH][RW];
 {% endif %}
 #pragma HLS ARRAY_PARTITION variable=local_in complete dim=1
 #pragma HLS ARRAY_PARTITION variable=local_in complete dim=2
@@ -215,7 +223,7 @@ void conv_layer{{ index }}(
 {% if use_fixed and input_is_spike %}
                 local_in[ic][bh][bw][rh][rw] = (spike_t)in[(ic * IH + ih) * IW + iw];
 {% else %}
-                local_in[ic][bh][bw][rh][rw] = (data_t)in[(ic * IH + ih) * IW + iw];
+                local_in[ic][bh][bw][rh][rw] = ({{ in_t }})in[(ic * IH + ih) * IW + iw];
 {% endif %}
                 if (bw == K - 1) { bw = 0; rw++; } else { bw++; }
             }
@@ -227,7 +235,7 @@ void conv_layer{{ index }}(
     // Spike input is 1-bit: keep the buffer as spike_t to save BRAM/registers.
     spike_t local_in[{{ layer.in_ch * layer.in_h * layer.in_w }}];
 {% else %}
-    data_t local_in[{{ layer.in_ch * layer.in_h * layer.in_w }}];
+    {{ in_t }} local_in[{{ layer.in_ch * layer.in_h * layer.in_w }}];
 {% endif %}
 #pragma HLS ARRAY_PARTITION variable=local_in cyclic factor={{ conv_partition_factor }}
     CONV{{ index }}_LOAD_IN: for (int i = 0; i < IC * IH * IW; i++) {
@@ -235,7 +243,7 @@ void conv_layer{{ index }}(
 {% if use_fixed and input_is_spike %}
         local_in[i] = in[i];
 {% else %}
-        local_in[i] = (data_t)in[i];
+        local_in[i] = ({{ in_t }})in[i];
 {% endif %}
     }
 {% endif %}

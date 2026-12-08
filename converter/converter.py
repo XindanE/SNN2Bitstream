@@ -342,6 +342,29 @@ def convert_model(ir_path, use_fixed=False, use_pragma=False,
               "spike-input designs (where the MAC is add-only).")
         mul_impl_fabric = False
 
+    # Input wider than data_t (large event counts at --data-width 16): the first layer reads it as
+    # data_wide_t (input's integer bits, data_t's fraction bits) instead of clamping it to data_t.
+    input_wide_type, input_wide_int = None, None
+    if (use_fixed and not input_is_binary and stages and stages[0]["non_lif_layers"]
+            and input_fixed_config.get("int", 8) + (1 if input_fixed_config["type_class"] in ("uint", "ufixed") else 0)
+                > fixed_config["int"]):
+        first = stages[0]["non_lif_layers"][0]
+        wide_int = input_fixed_config["int"] + (1 if input_fixed_config["type_class"] in ("uint", "ufixed") else 0)
+        if backend == "bambu" or first["type"] not in ("Conv2d", "DepthwiseConv2d", "Linear"):
+            print(f"[Warn] Input values above {2 ** (fixed_config['int'] - 1) - 1} are clamped to data_t "
+                  f"<{fixed_config['width']},{fixed_config['int']}> (wide first-layer input needs the Vitis "
+                  f"backend and a Conv/Linear first layer)")
+        else:
+            input_wide_int = wide_int
+            input_wide_type = (f"ap_fixed<{wide_int + fixed_config['width'] - fixed_config['int']}, "
+                               f"{wide_int}, AP_TRN, AP_SAT>")
+            first["input_wide_type"] = input_wide_type
+            print(f"[Info] First layer reads the input as {input_wide_type}: data_t "
+                  f"<{fixed_config['width']},{fixed_config['int']}> would clamp input values above "
+                  f"{2 ** (fixed_config['int'] - 1) - 1}")
+            if streaming:
+                print("[Warn] --streaming projects still clamp the input to data_t")
+
     spike_input_layers: set[int] = set()
     for stage in stages:
         stage_idx = stage["stage_idx"]
@@ -511,6 +534,8 @@ def convert_model(ir_path, use_fixed=False, use_pragma=False,
                 in_int_bits = 1
             elif layer.get("input_is_narrow_data"):
                 in_int_bits = 1
+            elif layer.get("input_wide_type"):
+                in_int_bits = input_wide_int
             else:
                 in_int_bits = fixed_config.get("int", 16)
             # N_MAC per output
@@ -709,6 +734,7 @@ def convert_model(ir_path, use_fixed=False, use_pragma=False,
         "input_fixed_config": input_fixed_config, "output_fixed_config": output_fixed_config,
         "acc_fixed_config": acc_fixed_config,
         "input_hls_type": input_hls_type,   "input_gcc_type": input_gcc_type,
+        "input_wide_type": input_wide_type,
         "output_hls_type": output_hls_type, "output_gcc_type": output_gcc_type,
         "acc_hls_type": acc_hls_type,       "acc_gcc_type": acc_gcc_type,
         "opt_tags": opt_tags, "parallel_factor": parallel_factor,

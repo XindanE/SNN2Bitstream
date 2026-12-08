@@ -15,6 +15,8 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 -#}
+{# input type of this layer: data_wide_t when the input range exceeds data_t #}
+{% set in_t = "data_wide_t" if (use_fixed and layer.input_wide_type is defined and layer.input_wide_type) else "data_t" %}
 // Depthwise Convolutional Layer {{ index }}
 #include "dw_conv_layer{{ index }}.h"
 #include "weights{{ layer.pair_idx }}.h"
@@ -29,6 +31,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 #include <ap_fixed.h>
 typedef ap_fixed<{{ fixed_config.width }}, {{ fixed_config.int }}, AP_TRN, AP_SAT> data_t;
 typedef ap_ufixed<16, 1, AP_TRN, AP_SAT> data_narrow_t;  // pooled-spike activations in [0,1]
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef {{ layer.input_wide_type }} data_wide_t;
+{% endif %}
 typedef ap_uint<1> spike_t;
 {% if quant_weight %}
 typedef ap_int<{{ quant_weight.bit_width }}> w_t;
@@ -43,6 +48,9 @@ typedef ap_fixed<{{ layer.acc_width|default(fixed_config.width * 2) }}, {{ layer
 #else
 typedef float data_t;
 typedef float data_narrow_t;
+{% if use_fixed and layer.input_wide_type is defined and layer.input_wide_type %}
+typedef float data_wide_t;
+{% endif %}
 typedef uint8_t spike_t;
 {% if quant_weight %}
 typedef int32_t w_t;
@@ -71,7 +79,7 @@ void dw_conv_layer{{ index }}(
 {% elif use_fixed and layer.input_is_narrow_data is defined and layer.input_is_narrow_data %}
     const data_narrow_t in[{{ layer.channels * layer.in_h * layer.in_w }}]
 {% else %}
-    const data_t in[{{ layer.channels * layer.in_h * layer.in_w }}]
+    const {{ in_t }} in[{{ layer.channels * layer.in_h * layer.in_w }}]
 {% endif %}
 ) {
 #pragma HLS INLINE off
@@ -113,7 +121,7 @@ void dw_conv_layer{{ index }}(
     // Spike input is 1-bit: keep the buffer as spike_t to save BRAM/registers.
     spike_t local_in[{{ layer.channels * layer.in_h * layer.in_w }}];
 {% else %}
-    data_t local_in[{{ layer.channels * layer.in_h * layer.in_w }}];
+    {{ in_t }} local_in[{{ layer.channels * layer.in_h * layer.in_w }}];
 {% endif %}
 #pragma HLS ARRAY_PARTITION variable=local_in cyclic factor={{ conv_partition_factor }}
     DW_CONV{{ index }}_LOAD_IN: for (int i = 0; i < C * IH * IW; i++) {
@@ -121,7 +129,7 @@ void dw_conv_layer{{ index }}(
 {% if use_fixed and input_is_spike %}
         local_in[i] = in[i];
 {% else %}
-        local_in[i] = (data_t)in[i];
+        local_in[i] = ({{ in_t }})in[i];
 {% endif %}
     }
 {% endif %}
