@@ -191,12 +191,140 @@ def _fold_bn_into_model(model, modules=None):
     return folded_count
 
 
-def standardize_state_dict(model, input_shape, modules=None):
+def _per_tensor_int_weight(name, scale, zero_point, signed=True):
+    """True if an imported weight quantization fits the hardware (one scale per layer, zero point 0, signed).
+    Otherwise warn: the layer is then quantized post-training from its float weights, as for any float layer."""
+    if scale.numel() != 1:
+        print(f"[Warn] {name}: {scale.numel()} weight scales (per-channel quantization); the generated hardware "
+              f"uses one weight scale per layer, so this layer is re-quantized per tensor from its float weights.")
+        return False
+    if bool((zero_point != 0).any()) or not signed:
+        print(f"[Warn] {name}: weight zero point is not 0; the generated hardware expects symmetric signed "
+              f"weights, so this layer is re-quantized from its float weights.")
+        return False
+    return True
+
+
+def _import_quantized_layers(model):
+    """Find layers whose integer weights were already chosen by a quantization library and keep those integers.
+
+    Brevitas QuantConv2d/QuantLinear (subclasses of nn.Conv2d/nn.Linear): the weights the model actually uses come from
+    quant_weight(). torch.ao converted int8 layers (torch.ao.nn.quantized Conv2d/Linear) are not nn.Conv2d/nn.Linear:
+    each is replaced by the float layer with the same dequantized weights, so the layer walk below sees it.
+    Each such layer gets ._import_quant = (dequantized weight, scale, bit width); returns how many were found.
+    """
+    try:
+        import torch.ao.nn.quantized as aoq
+        ao_types = (aoq.Conv2d, aoq.Linear)
+    except ImportError:
+        ao_types = ()
+    found = 0
+    for parent in list(model.modules()):
+        for child_name, m in list(parent.named_children()):
+            name = f"{type(m).__name__} '{child_name}'"
+            if isinstance(m, (nn.Conv2d, nn.Linear)) and callable(getattr(m, "quant_weight", None)):
+                qw = m.quant_weight()
+                scale, zp = qw.scale.detach().flatten(), qw.zero_point.detach().flatten()
+                if _per_tensor_int_weight(name, scale, zp, bool(qw.signed)):
+                    m._import_quant = (qw.value.detach().cpu().float(), float(scale), int(round(float(qw.bit_width))))
+                    found += 1
+            elif ao_types and isinstance(m, ao_types):
+                qt = m.weight()
+                keep = (_per_tensor_int_weight(name, torch.zeros(2), torch.zeros(1))
+                        if qt.qscheme() not in (torch.per_tensor_affine, torch.per_tensor_symmetric) else
+                        _per_tensor_int_weight(name, torch.tensor([qt.q_scale()]), torch.tensor([qt.q_zero_point()]),
+                                               qt.dtype == torch.qint8))
+                bias = m.bias()
+                if isinstance(m, aoq.Conv2d):
+                    f = nn.Conv2d(m.in_channels, m.out_channels, m.kernel_size, stride=m.stride, padding=m.padding,
+                                  dilation=m.dilation, groups=m.groups, bias=bias is not None)
+                else:
+                    f = nn.Linear(m.in_features, m.out_features, bias=bias is not None)
+                with torch.no_grad():
+                    f.weight.copy_(qt.dequantize())
+                    if bias is not None:
+                        f.bias.copy_(bias.detach())
+                if keep:
+                    f._import_quant = (qt.dequantize().cpu(), float(qt.q_scale()), 8)
+                    found += 1
+                setattr(parent, child_name, f)
+    return found
+
+
+def _load_ao_quantized_state_dict(model, sd):
+    """Load a torch.ao converted state_dict into the float model it came from.
+
+    Converted int8 layers save a quantized weight: Linear under '<name>._packed_params._packed_params'
+    (weight, bias), Conv2d under '<name>.weight' / '<name>.bias'. Each is written into the matching float
+    nn.Linear/nn.Conv2d (dequantized) with ._import_quant set; the remaining float entries load as usual.
+    Returns the number of layers whose integers are kept, None if sd has no quantized tensors.
+    """
+    if not any(torch.is_tensor(v) and v.is_quantized for v in sd.values()) and \
+            not any(k.endswith("._packed_params._packed_params") for k in sd):
+        return None
+    used, found, loaded = set(), 0, set()
+    for name, m in model.named_modules():
+        if isinstance(m, nn.Linear) and f"{name}._packed_params._packed_params" in sd:
+            qw, bias = sd[f"{name}._packed_params._packed_params"][:2]
+            used.update(k for k in sd if k.startswith(f"{name}."))
+        elif isinstance(m, nn.Conv2d) and torch.is_tensor(sd.get(f"{name}.weight")) and sd[f"{name}.weight"].is_quantized:
+            qw, bias = sd[f"{name}.weight"], sd.get(f"{name}.bias")
+            used.update(k for k in sd if k.startswith(f"{name}."))
+        else:
+            continue
+        label = f"{type(m).__name__} '{name}'"
+        keep = (_per_tensor_int_weight(label, torch.zeros(2), torch.zeros(1))
+                if qw.qscheme() not in (torch.per_tensor_affine, torch.per_tensor_symmetric) else
+                _per_tensor_int_weight(label, torch.tensor([qw.q_scale()]), torch.tensor([qw.q_zero_point()]),
+                                       qw.dtype == torch.qint8))
+        with torch.no_grad():
+            m.weight.copy_(qw.dequantize())
+            if bias is not None and m.bias is not None:
+                m.bias.copy_(bias.detach().float())
+        if keep:
+            m._import_quant = (qw.dequantize().cpu(), float(qw.q_scale()), 8)
+            found += 1
+        loaded.add(name)
+    # QuantStub/observer state (scale, zero_point, ...) has no float counterpart: skip it
+    rest = {k: v for k, v in sd.items() if k not in used and not (torch.is_tensor(v) and v.is_quantized)
+            and not k.endswith((".scale", ".zero_point"))}
+    missing, unexpected = model.load_state_dict(rest, strict=False)
+    missing = [k for k in missing if not any(k.startswith(n + ".") for n in loaded)]
+    if missing or unexpected:
+        raise SystemExit(f"[Error] converted state_dict does not match the model: missing {missing}, "
+                         f"unexpected {unexpected}")
+    return found
+
+
+def _layer_weight(m, prefix, imported):
+    """Weight to save for layer m; for an imported quantized layer also records its scale under the export prefix."""
+    if hasattr(m, "_import_quant") and imported is not None:
+        w, scale, bits = m._import_quant
+        imported[f"{prefix}_weight_scale"] = scale
+        imported[f"{prefix}_weight_symmetric"] = True
+        imported[f"{prefix}_weight_zero_point"] = 0
+        return w
+    return m.weight.detach().cpu()
+
+
+def _layer_bits(m):
+    """Weight bit width of an imported quantized layer, else the ._bitwidth set by the model (None if neither)."""
+    return m._import_quant[2] if hasattr(m, "_import_quant") else getattr(m, "_bitwidth", None)
+
+
+def _bits_entry(m):
+    """{"bitwidth": n} when the weight bit width of a conv layer is known, else {} (float conv layers keep their layer_defs)."""
+    b = _layer_bits(m)
+    return {} if b is None else {"bitwidth": b}
+
+
+def standardize_state_dict(model, input_shape, modules=None, imported=None):
     """Walk model modules and produce a standardized state_dict + layer_defs list.
 
     input_shape: (C, H, W) for CSNN models; None for FCN models.
     modules: forward-ordered layers; None walks model.modules().
     Returns (state_dict, layer_defs).
+    imported: dict to fill with the weight scales of imported quantized layers (see _import_quantized_layers).
     """
     # Template models (CSNNNet) build self.layer_defs in __init__ with correct spatial tracking. Re-deriving via model.modules() is wrong: pool_layers are registered before conv_layers, so traversal visits pools first and corrupts cur_h/cur_w before conv dims are computed. Use the pre-built layer_defs and already-standardized keys.
     if getattr(model, 'layer_defs', None):
@@ -245,7 +373,7 @@ def standardize_state_dict(model, input_shape, modules=None):
             is_pointwise = (expect_pointwise and k == 1 and m.groups == 1)
 
             if is_depthwise:
-                state_dict[f"dw_conv_layers.{dw_conv_idx}.weight"] = m.weight.detach().cpu()
+                state_dict[f"dw_conv_layers.{dw_conv_idx}.weight"] = _layer_weight(m, f"dw_conv_{dw_conv_idx}", imported)
                 if m.bias is not None:
                     state_dict[f"dw_conv_layers.{dw_conv_idx}.bias"] = m.bias.detach().cpu()
 
@@ -254,6 +382,7 @@ def standardize_state_dict(model, input_shape, modules=None):
                 layer_defs.append({
                     "type":        "DepthwiseConv2d",
                     "name":        f"dw_conv{dw_conv_idx + 1}",
+                    **_bits_entry(m),
                     "channels":    m.in_channels,
                     "kernel_size": k,
                     "stride":      s,
@@ -268,13 +397,14 @@ def standardize_state_dict(model, input_shape, modules=None):
                 expect_pointwise = True
 
             elif is_pointwise:
-                state_dict[f"pw_conv_layers.{pw_conv_idx}.weight"] = m.weight.detach().cpu()
+                state_dict[f"pw_conv_layers.{pw_conv_idx}.weight"] = _layer_weight(m, f"pw_conv_{pw_conv_idx}", imported)
                 if m.bias is not None:
                     state_dict[f"pw_conv_layers.{pw_conv_idx}.bias"] = m.bias.detach().cpu()
 
                 layer_defs.append({
                     "type":        "Conv2d",
                     "name":        f"pw_conv{pw_conv_idx + 1}",
+                    **_bits_entry(m),
                     "in_ch":       cur_c,
                     "out_ch":      m.out_channels,
                     "kernel_size": 1,
@@ -288,7 +418,7 @@ def standardize_state_dict(model, input_shape, modules=None):
                 expect_pointwise = False
 
             else:
-                state_dict[f"conv_layers.{conv_idx}.weight"] = m.weight.detach().cpu()
+                state_dict[f"conv_layers.{conv_idx}.weight"] = _layer_weight(m, f"conv_{conv_idx}", imported)
                 if m.bias is not None:
                     state_dict[f"conv_layers.{conv_idx}.bias"] = m.bias.detach().cpu()
 
@@ -297,6 +427,7 @@ def standardize_state_dict(model, input_shape, modules=None):
                 layer_defs.append({
                     "type":        "Conv2d",
                     "name":        f"conv{conv_idx + 1}",
+                    **_bits_entry(m),
                     "in_ch":       cur_c,
                     "out_ch":      m.out_channels,
                     "kernel_size": k,
@@ -343,7 +474,7 @@ def standardize_state_dict(model, input_shape, modules=None):
             is_last_linear = (linear_count == num_linears)
 
             if is_last_linear:
-                state_dict["fc_out.weight"] = m.weight.detach().cpu()
+                state_dict["fc_out.weight"] = _layer_weight(m, "fc_out", imported)
                 if m.bias is not None:
                     state_dict["fc_out.bias"] = m.bias.detach().cpu()
                 layer_defs.append({
@@ -351,10 +482,10 @@ def standardize_state_dict(model, input_shape, modules=None):
                     "name": "fc_out",
                     "in":   m.in_features,
                     "out":  m.out_features,
-                    "bitwidth": getattr(m, "_bitwidth", None),
+                    "bitwidth": _layer_bits(m),
                 })
             else:
-                state_dict[f"fc_layers.{fc_idx}.weight"] = m.weight.detach().cpu()
+                state_dict[f"fc_layers.{fc_idx}.weight"] = _layer_weight(m, f"fc_{fc_idx}", imported)
                 if m.bias is not None:
                     state_dict[f"fc_layers.{fc_idx}.bias"] = m.bias.detach().cpu()
                 layer_defs.append({
@@ -362,7 +493,7 @@ def standardize_state_dict(model, input_shape, modules=None):
                     "name": f"fc{conv_idx + fc_idx + 1}",
                     "in":   m.in_features,
                     "out":  m.out_features,
-                    "bitwidth": getattr(m, "_bitwidth", None),
+                    "bitwidth": _layer_bits(m),
                 })
                 fc_idx += 1
 
@@ -456,11 +587,21 @@ def standardize_checkpoint(model_class_path, ckpt_path, out_path,
     else:
         model = model_cls()
 
-    raw_ckpt = torch.load(ckpt_path, map_location="cpu")
-    raw_sd = raw_ckpt
-    if isinstance(raw_ckpt, dict) and "state_dict" in raw_ckpt:
-        raw_sd = raw_ckpt["state_dict"]
-    model.load_state_dict(raw_sd)
+    raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if isinstance(raw_ckpt, nn.Module):
+        # A whole saved model (torch.save(model)), e.g. a torch.ao converted int8 model whose state_dict
+        # only loads into the converted module structure.
+        model = raw_ckpt
+        n_ao = 0
+    else:
+        raw_sd = raw_ckpt
+        if isinstance(raw_ckpt, dict) and "state_dict" in raw_ckpt:
+            raw_sd = raw_ckpt["state_dict"]
+        n_ao = _load_ao_quantized_state_dict(model, raw_sd)
+        if n_ao is None:
+            model.load_state_dict(raw_sd)
+    model.eval()
+    n_imported = _import_quantized_layers(model) + (n_ao or 0)
 
 
     passthrough = {}
@@ -471,6 +612,10 @@ def standardize_checkpoint(model_class_path, ckpt_path, out_path,
 
     structure = detect_structure(model)
     print(f"[Info] Detected structure: {structure}")
+
+    if n_imported and any(isinstance(m, nn.BatchNorm2d) for m in model.modules()):
+        raise SystemExit("[Error] The model has BatchNorm layers next to quantized layers: folding BatchNorm would "
+                         "change the quantized weights. Fold BatchNorm before quantizing.")
 
     if structure["has_conv"] and input_shape is None:
         raise ValueError(
@@ -488,13 +633,21 @@ def standardize_checkpoint(model_class_path, ckpt_path, out_path,
     if structure["has_conv"]:
         _fold_bn_into_model(model, modules)
 
-    state_dict, layer_defs = standardize_state_dict(model, input_shape, modules)
+    imported = {}
+    state_dict, layer_defs = standardize_state_dict(model, input_shape, modules, imported)
 
     print(f"[Info] layer_defs ({len(layer_defs)} layers):")
     for i, ld in enumerate(layer_defs):
         print(f"  [{i}] {ld['type']}  {ld.get('name', '')}")
 
     save_dict = {"state_dict": state_dict, "layer_defs": layer_defs, **passthrough}
+    if imported:
+        # Same fields as a QAT checkpoint: export_ir then keeps these scales (and so the integers) instead of
+        # re-quantizing; layers without an imported scale are still quantized post-training.
+        save_dict["qat_scales"] = imported
+        save_dict["training_meta"] = {"training_method": "QAT"}
+        bits = sorted({ld["bitwidth"] for ld in layer_defs if ld.get("bitwidth")})
+        print(f"[Info] Kept the integer weights of {n_imported} quantized layer(s) ({'/'.join(map(str, bits))}-bit)")
     if passthrough:
         print(f"[Info] Preserved metadata: {passthrough}")
     torch.save(save_dict, out_path)
