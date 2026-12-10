@@ -47,3 +47,5 @@ sparse = true
 quant = "qat_ft"
 qat_ft_epochs = 20
 data_width = 16
+unroll = "ic"
+pack_spikes = true
