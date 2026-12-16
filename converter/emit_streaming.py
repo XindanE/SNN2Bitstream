@@ -253,6 +253,8 @@ def emit_streaming_stages(output_dir, stages, ir, ir_path,
     }
     render_template(env_s, "vivado_streaming_zcu104.tcl.j2", vivado_ctx,
                     xilinx_streaming_dir, "vivado_streaming_zcu104.tcl")
+    render_template(env_s, "vivado_streaming_pynq_z2.tcl.j2", vivado_ctx,
+                    xilinx_streaming_dir, "vivado_streaming_pynq_z2.tcl")
     render_template(env_s, "run_vitis_streaming.tcl.j2", vivado_ctx,
                     xilinx_streaming_dir, "run_vitis_streaming.tcl")
     render_template(env_s, "main_sd_streaming.c.j2", vivado_ctx,

@@ -22,7 +22,7 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $0 <project_name>
+Usage: $0 <project_name> [--device zcu104|pynq-z2]
 
 Copies generated C++ from backend_projects/<project_name>/cpp/ to backend_projects/<project_name>/xilinx/src/
 and runs Vitis HLS + Vivado + Vitis to generate bitstream and ELF.
@@ -33,9 +33,14 @@ Prerequisite: SW flow must have generated C++ code in backend_projects/<project_
 Arguments:
   project_name  Name of the project (matches backend_projects/<project_name>/cpp/)
 
+Options:
+  --device      Target board (default zcu104):
+                  zcu104   AMD ZCU104, xczu7ev-ffvc1156-2-e, Cortex-A53; build in xilinx/ (bambu/)
+                  pynq-z2  TUL PYNQ-Z2, xc7z020clg400-1, Cortex-A9; build in xilinx_pynqz2/ (bambu_pynqz2/)
+
 Examples:
   $0 nmnist_fcn_SPQ
-  $0 myproj_scnn
+  $0 myproj_scnn --device pynq-z2
 EOF
 }
 
@@ -44,14 +49,22 @@ if [ "$#" -lt 1 ]; then
     exit 1
 fi
 
-PROJ_NAME="$1"
-
-case "$PROJ_NAME" in
-    -h|--help)
-        usage
-        exit 0
-        ;;
-esac
+PROJ_NAME=""
+DEVICE="zcu104"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --device)
+            [[ $# -ge 2 ]] || { echo "[Error] --device needs a value (zcu104 or pynq-z2)"; exit 1; }
+            DEVICE="$2"; shift 2 ;;
+        --device=*) DEVICE="${1#--device=}"; shift ;;
+        -*) echo "[Error] unknown option: $1"; usage; exit 1 ;;
+        *)
+            [[ -z "$PROJ_NAME" ]] || { echo "[Error] more than one project name: $PROJ_NAME $1"; exit 1; }
+            PROJ_NAME="$1"; shift ;;
+    esac
+done
+[[ -n "$PROJ_NAME" ]] || { usage; exit 1; }
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT_DIR}/script/lib_flow.sh"
@@ -60,15 +73,37 @@ source "${ROOT_DIR}/script/lib_flow.sh"
 PROJ_BASE="${SNN2B_OUTPUT_DIR:-backend_projects}"
 [[ "$PROJ_BASE" = /* ]] || PROJ_BASE="${ROOT_DIR}/${PROJ_BASE}"
 OUT_C_DIR="${PROJ_BASE}/${PROJ_NAME}/cpp"
-XILINX_PROJ_DIR="${PROJ_BASE}/${PROJ_NAME}/xilinx"
-BAMBU_BUILD_DIR="${PROJ_BASE}/${PROJ_NAME}/bambu"
-XILINX_SRC_DIR="${XILINX_PROJ_DIR}/src"
 HLS_TEMPLATE_DIR="${ROOT_DIR}/frontend/xilinx_templates"
 
 # Board suffix used in generated Vivado project names. Set BOARD_TAG together with
 # FPGA_PART / BOARD_MATCH to target a board other than the ZCU104
-BOARD_TAG="${BOARD_TAG:-zcu104}"
-export BOARD_TAG
+case "$DEVICE" in
+    zcu104)
+        BOARD_TAG="${BOARD_TAG:-zcu104}"
+        VIVADO_TCL="vivado_build_inference_zcu104.tcl"
+        BAMBU_VIVADO_TCL="build_block_design_bambu.tcl"
+        STREAM_VIVADO_TCL="vivado_streaming_zcu104.tcl"
+        VITIS_PROC="psu_cortexa53_0"
+        XILINX_PROJ_DIR="${PROJ_BASE}/${PROJ_NAME}/xilinx"
+        BAMBU_BUILD_DIR="${PROJ_BASE}/${PROJ_NAME}/bambu"
+        ;;
+    pynq-z2)
+        BOARD_TAG="pynqz2"
+        export FPGA_PART="xc7z020clg400-1"
+        VIVADO_TCL="vivado_build_inference_pynq_z2.tcl"
+        BAMBU_VIVADO_TCL="build_block_design_bambu_pynq_z2.tcl"
+        STREAM_VIVADO_TCL="vivado_streaming_pynq_z2.tcl"
+        VITIS_PROC="ps7_cortexa9_0"
+        XILINX_PROJ_DIR="${PROJ_BASE}/${PROJ_NAME}/xilinx_${BOARD_TAG}"
+        BAMBU_BUILD_DIR="${PROJ_BASE}/${PROJ_NAME}/bambu_${BOARD_TAG}"
+        ;;
+    *)
+        echo "[Error] unknown --device '$DEVICE' (zcu104 or pynq-z2)"
+        exit 1
+        ;;
+esac
+export BOARD_TAG VITIS_PROC
+XILINX_SRC_DIR="${XILINX_PROJ_DIR}/src"
 
 require_tool() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -93,13 +128,18 @@ run_bambu_flow() {
     cp -r "${OUT_C_DIR}"/. "${BAMBU_BUILD_DIR}/"
  
     cp "${ROOT_DIR}/tools/xinference_bambu.h" "${BAMBU_BUILD_DIR}/" 2>/dev/null || true
+    if [[ "$DEVICE" != "zcu104" ]]; then
+        cp "${HLS_TEMPLATE_DIR}/${BAMBU_VIVADO_TCL}" "${HLS_TEMPLATE_DIR}/run_vitis_bambu.tcl" "${BAMBU_BUILD_DIR}/"
+        mkdir -p "${BAMBU_BUILD_DIR}/boards"
+        cp "${HLS_TEMPLATE_DIR}"/boards/* "${BAMBU_BUILD_DIR}/boards/"
+    fi
     cd "${BAMBU_BUILD_DIR}"
 
     echo -e "\n[1/3] Running Bambu HLS synthesis (can take a while for large models) ..."
     run_timed "Bambu HLS" bash run_bambu.sh
 
     echo -e "\n[2/3] Running Vivado block design (can take hours for large designs) ..."
-    run_timed "Vivado" vivado -mode batch -source build_block_design_bambu.tcl -tclargs "${PROJ_NAME}"
+    run_timed "Vivado" vivado -mode batch -source "${BAMBU_VIVADO_TCL}" -tclargs "${PROJ_NAME}"
 
     local XSA_FILE="${BAMBU_BUILD_DIR}/vivado_${PROJ_NAME}_${BOARD_TAG}/${PROJ_NAME}_${BOARD_TAG}.xsa"
     if [[ ! -f "$XSA_FILE" ]]; then
@@ -137,6 +177,19 @@ run_streaming_flow() {
     done
     # Vitis host build reads ../model.h relative to the streaming dir.
     cp "${OUT_C_DIR}/model.h" "${XILINX_PROJ_DIR}/model.h" 2>/dev/null || true
+    if [[ "$DEVICE" != "zcu104" ]]; then
+        local GEN_DIR="${PROJ_BASE}/${PROJ_NAME}/xilinx/streaming"
+        if [[ ! -f "${GEN_DIR}/${STREAM_VIVADO_TCL}" ]]; then
+            echo "[Error] ${GEN_DIR}/${STREAM_VIVADO_TCL} not found; regenerate the project with this converter (--streaming)."
+            exit 1
+        fi
+        for sdir in "${GEN_DIR}"/stage*/; do
+            cp "$sdir/run_hls_stage.tcl" "${STREAM_DIR}/$(basename "$sdir")/"
+        done
+        cp "${GEN_DIR}/${STREAM_VIVADO_TCL}" "${GEN_DIR}/run_vitis_streaming.tcl" "${GEN_DIR}/main_sd_streaming.c" "${STREAM_DIR}/"
+        mkdir -p "${STREAM_DIR}/boards"
+        cp "${HLS_TEMPLATE_DIR}"/boards/* "${STREAM_DIR}/boards/"
+    fi
 
     echo -e "\n[1/3] Per-stage HLS synthesis (can take a while for large models) ..."
     run_timed "HLS (all stages)" bash "${ROOT_DIR}/script/run_streaming_hls.sh" "${PROJ_NAME}" "${STREAM_DIR}"
@@ -151,7 +204,7 @@ run_streaming_flow() {
 
     echo -e "\n[2/3] Vivado streaming integration (can take hours for large designs) ..."
     cd "${STREAM_DIR}"
-    run_timed "Vivado" vivado -mode batch -source vivado_streaming_zcu104.tcl -tclargs "${PROJ_NAME}"
+    run_timed "Vivado" vivado -mode batch -source "${STREAM_VIVADO_TCL}" -tclargs "${PROJ_NAME}"
 
     local BITSTREAM
     BITSTREAM=$(find "${STREAM_DIR}" -name '*_wrapper.bit' 2>/dev/null | head -1)
@@ -193,8 +246,12 @@ run_vitis_flow() {
     # Copy HLS/Vivado/Vitis Tcl templates
     cp "${HLS_TEMPLATE_DIR}/run_hls_inference.tcl" \
           "${XILINX_PROJ_DIR}/run_hls_inference.tcl"
-    cp "${HLS_TEMPLATE_DIR}/vivado_build_inference_zcu104.tcl" \
-          "${XILINX_PROJ_DIR}/vivado_build_inference_zcu104.tcl"
+    cp "${HLS_TEMPLATE_DIR}/${VIVADO_TCL}" \
+          "${XILINX_PROJ_DIR}/${VIVADO_TCL}"
+    if [[ "$DEVICE" != "zcu104" ]]; then
+        mkdir -p "${XILINX_PROJ_DIR}/boards"
+        cp "${HLS_TEMPLATE_DIR}"/boards/* "${XILINX_PROJ_DIR}/boards/"
+    fi
     cp "${HLS_TEMPLATE_DIR}/run_vitis_app.tcl" \
           "${XILINX_PROJ_DIR}/run_vitis_app.tcl"
 
@@ -221,7 +278,7 @@ run_vitis_flow() {
     fi
 
     echo -e "\n[3/4] Running Vivado (can take hours for large designs) ..."
-    run_timed "Vivado" vivado -mode batch -source vivado_build_inference_zcu104.tcl -tclargs "${PROJ_NAME}"
+    run_timed "Vivado" vivado -mode batch -source "${VIVADO_TCL}" -tclargs "${PROJ_NAME}"
 
     local BITSTREAM XSA_FILE ELF_FILE XILINX_REPORT
     BITSTREAM="${XILINX_PROJ_DIR}/vivado_${PROJ_NAME}_${BOARD_TAG}/${PROJ_NAME}_${BOARD_TAG}.runs/impl_1/design_1_wrapper.bit"
@@ -267,6 +324,7 @@ echo "  SNN to Bitstream - Xilinx Flow"
 echo "PROJECT_NAME    = ${PROJ_NAME}"
 echo "OUT_C_DIR       = ${OUT_C_DIR}"
 echo "XILINX_PROJ_DIR = ${XILINX_PROJ_DIR}"
+echo "DEVICE          = ${DEVICE}"
 
 start_log "${PROJ_BASE}/${PROJ_NAME}/hw_flow.log"
 

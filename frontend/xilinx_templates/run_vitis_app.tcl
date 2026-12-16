@@ -39,12 +39,12 @@
 # Setup
 set proj_dir [file normalize [pwd]]
 set proj_name [file tail $proj_dir]
+set board_tag [expr {[info exists ::env(BOARD_TAG)] && $::env(BOARD_TAG) ne "" ? $::env(BOARD_TAG) : "zcu104"}]
 # Builds live in backend_projects/<project>/xilinx; name the workspace after <project>
-if {$proj_name eq "xilinx"} { set proj_name [file tail [file dirname $proj_dir]] }
+if {$proj_name eq "xilinx" || $proj_name eq "xilinx_${board_tag}"} { set proj_name [file tail [file dirname $proj_dir]] }
 
 # Auto-detect XSA file (prefer one matching project name). BOARD_TAG must match the
 # one the Vivado build used, otherwise the project directory name will not match.
-set board_tag [expr {[info exists ::env(BOARD_TAG)] && $::env(BOARD_TAG) ne "" ? $::env(BOARD_TAG) : "zcu104"}]
 set xsa_candidates [glob -nocomplain -directory $proj_dir vivado_*_${board_tag}/*.xsa]
 if {[llength $xsa_candidates] == 0} {
     puts "ERROR: No .xsa file found in vivado_*_${board_tag}/"
@@ -60,6 +60,16 @@ foreach candidate $xsa_candidates {
 }
 if {$xsa_path eq ""} {
     set xsa_path [lindex $xsa_candidates end]
+}
+
+set vitis_proc [expr {[info exists ::env(VITIS_PROC)] && $::env(VITIS_PROC) ne "" ? $::env(VITIS_PROC) : "psu_cortexa53_0"}]
+switch -glob -- $vitis_proc {
+    psu_cortexa53_* { set vitis_arch "64-bit"; set fsbl_domain "zynqmp_fsbl" }
+    ps7_cortexa9_*  { set vitis_arch "32-bit"; set fsbl_domain "zynq_fsbl" }
+    default {
+        puts "ERROR: unsupported VITIS_PROC '$vitis_proc' (psu_cortexa53_0 or ps7_cortexa9_0)"
+        exit 1
+    }
 }
 
 # Names
@@ -94,7 +104,7 @@ if {$argc >= 1} {
     }
 }
 
-puts "  Vitis Automation for ZCU104"
+puts "  Vitis Automation ($vitis_proc)"
 puts "  Project:      $proj_name"
 puts "  XSA:          $xsa_path"
 puts "  Workspace:    $ws_dir"
@@ -124,10 +134,10 @@ puts "\n===> Step 2/6: Creating platform from XSA ..."
 
 platform create -name $hw_name \
     -hw $xsa_path \
-    -proc {psu_cortexa53_0} \
+    -proc $vitis_proc \
     -os {standalone} \
-    -arch {64-bit} \
-    -fsbl-target {psu_cortexa53_0} \
+    -arch $vitis_arch \
+    -fsbl-target $vitis_proc \
     -out $ws_dir
 
 platform write
@@ -137,7 +147,7 @@ puts "\n===> Step 3/6: Configuring BSP (xilffs for SD card) ..."
 
 platform active $hw_name
 
-domain active {zynqmp_fsbl}
+domain active $fsbl_domain
 bsp reload
 
 domain active {standalone_domain}
@@ -161,7 +171,7 @@ puts "\n===> Step 5/6: Creating application project ..."
 app create -name $sw_name \
     -platform $hw_name \
     -domain {standalone_domain} \
-    -proc {psu_cortexa53_0} \
+    -proc $vitis_proc \
     -os {standalone} \
     -lang {c} \
     -template {Empty Application}

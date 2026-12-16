@@ -41,7 +41,7 @@ Put them on `PATH` (source the Xilinx `settings64.sh`). The 2020.2 release also 
 ./snn2bitstream full --toml configs/mnist_fcn_rate.toml --mul-impl-fabric
 ```
 
-`configs/mnist_fcn_rate.toml` is a rate-coded MNIST FCSNN (784-128-10). Target board is the AMD ZCU104 (XCZU7EV Zynq UltraScale+ MPSoC) at 100 MHz.
+`configs/mnist_fcn_rate.toml` is a rate-coded MNIST FCSNN (784-128-10). Target board is the AMD ZCU104 (XCZU7EV Zynq UltraScale+ MPSoC) at 100 MHz; `--device pynq-z2` targets the PYNQ-Z2 (Bambu there runs at 75 MHz).
 
 `./snn2bitstream` forwards to `script/run_all.sh`; either name works.
 

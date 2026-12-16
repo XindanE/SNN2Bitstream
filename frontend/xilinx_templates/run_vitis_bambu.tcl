@@ -37,11 +37,20 @@
 # Setup
 set proj_dir [file normalize [pwd]]
 set proj_name [file tail $proj_dir]
+set board_tag [expr {[info exists ::env(BOARD_TAG)] && $::env(BOARD_TAG) ne "" ? $::env(BOARD_TAG) : "zcu104"}]
+set vitis_proc [expr {[info exists ::env(VITIS_PROC)] && $::env(VITIS_PROC) ne "" ? $::env(VITIS_PROC) : "psu_cortexa53_0"}]
+switch -glob -- $vitis_proc {
+    psu_cortexa53_* { set vitis_arch "64-bit"; set fsbl_domain "zynqmp_fsbl" }
+    ps7_cortexa9_*  { set vitis_arch "32-bit"; set fsbl_domain "zynq_fsbl" }
+    default {
+        puts "ERROR: unsupported VITIS_PROC '$vitis_proc' (psu_cortexa53_0 or ps7_cortexa9_0)"
+        exit 1
+    }
+}
 # Builds live in backend_projects/<project>/bambu; name the workspace after <project>
-if {$proj_name eq "bambu"} { set proj_name [file tail [file dirname $proj_dir]] }
+if {$proj_name eq "bambu" || $proj_name eq "bambu_${board_tag}"} { set proj_name [file tail [file dirname $proj_dir]] }
 
 # Auto-detect XSA file
-set board_tag [expr {[info exists ::env(BOARD_TAG)] && $::env(BOARD_TAG) ne "" ? $::env(BOARD_TAG) : "zcu104"}]
 set xsa_candidates [glob -nocomplain -directory $proj_dir vivado_*_${board_tag}/*.xsa]
 if {[llength $xsa_candidates] == 0} {
     puts "ERROR: No .xsa file found in vivado_*_${board_tag}/"
@@ -109,7 +118,7 @@ foreach p $model_h_search_paths {
     }
 }
 
-puts "  Vitis Automation for Bambu HLS on ZCU104"
+puts "  Vitis Automation for Bambu HLS ($vitis_proc)"
 puts "  Project:           $proj_name"
 puts "  XSA:               $xsa_path"
 puts "  Workspace:         $ws_dir"
@@ -149,10 +158,10 @@ puts "\n===> Step 2/7: Creating platform from XSA ..."
 
 platform create -name $hw_name \
     -hw $xsa_path \
-    -proc {psu_cortexa53_0} \
+    -proc $vitis_proc \
     -os {standalone} \
-    -arch {64-bit} \
-    -fsbl-target {psu_cortexa53_0} \
+    -arch $vitis_arch \
+    -fsbl-target $vitis_proc \
     -out $ws_dir
 
 platform write
@@ -162,7 +171,7 @@ puts "\n===> Step 3/7: Configuring BSP (xilffs for SD card) ..."
 
 platform active $hw_name
 
-domain active {zynqmp_fsbl}
+domain active $fsbl_domain
 bsp reload
 
 domain active {standalone_domain}
@@ -183,7 +192,7 @@ platform generate
 puts "\n===> Step 5/7: Checking xparameters.h for Bambu wrapper base address ..."
 
 # Find xparameters.h in the BSP
-set xparam_candidates [glob -nocomplain "$ws_dir/$hw_name/*/standalone_domain/bsp/psu_cortexa53_0/include/xparameters.h"]
+set xparam_candidates [glob -nocomplain "$ws_dir/$hw_name/*/standalone_domain/bsp/${vitis_proc}/include/xparameters.h"]
 if {[llength $xparam_candidates] > 0} {
     set xparam_path [lindex $xparam_candidates 0]
     puts "     xparameters.h: $xparam_path"
@@ -231,7 +240,7 @@ puts "\n===> Step 6/7: Creating application project ..."
 app create -name $sw_name \
     -platform $hw_name \
     -domain {standalone_domain} \
-    -proc {psu_cortexa53_0} \
+    -proc $vitis_proc \
     -os {standalone} \
     -lang {c} \
     -template {Empty Application}

@@ -33,13 +33,35 @@ PROJECTS=()
 # which case the more specialised flow is the one we report.
 find_rpt() {
     local proj="$1" name="$2" d hit
+    local tag="${BOARD_TAG:-zcu104}"
     for d in "${PROJECTS_DIR}/${proj}/xilinx/streaming" \
+             "${PROJECTS_DIR}/${proj}/xilinx_${tag}/streaming" \
              "${PROJECTS_DIR}/${proj}/bambu" \
-             "${PROJECTS_DIR}/${proj}/xilinx"; do
-        hit=$(ls "$d"/vivado_*_zcu104/*_zcu104.runs/impl_1/design_1_wrapper_"${name}".rpt 2>/dev/null | head -1 || true)
+             "${PROJECTS_DIR}/${proj}/bambu_${tag}" \
+             "${PROJECTS_DIR}/${proj}/xilinx" \
+             "${PROJECTS_DIR}/${proj}/xilinx_${tag}"; do
+        hit=$(ls "$d"/vivado_*_"${tag}"/*_"${tag}".runs/impl_1/design_1_wrapper_"${name}".rpt 2>/dev/null | head -1 || true)
         if [[ -n "$hit" ]]; then echo "$hit"; return; fi
     done
 }
+
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --device)
+            [[ $# -ge 2 ]] || { echo "[Error] --device needs a value (zcu104 or pynq-z2)"; exit 1; }
+            DEVICE_ARG="$2"; shift 2 ;;
+        --device=*) DEVICE_ARG="${1#--device=}"; shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+case "${DEVICE_ARG:-}" in
+    "") ;;
+    zcu104)  BOARD_TAG=zcu104 ;;
+    pynq-z2) BOARD_TAG=pynqz2 ;;
+    *) echo "[Error] unknown --device '${DEVICE_ARG}' (zcu104 or pynq-z2)"; exit 1 ;;
+esac
+set -- ${ARGS[@]+"${ARGS[@]}"}
 
 for arg in "$@"; do
     case "$arg" in
@@ -58,7 +80,7 @@ done
 
 if [[ ${#PROJECTS[@]} -eq 0 ]]; then
     cat <<EOF
-Usage: $0 [--csv] [--all] <project_name> [project_name ...]
+Usage: $0 [--csv] [--all] [--device zcu104|pynq-z2] <project_name> [project_name ...]
 
 Extract post-implementation resource utilization, HLS latency, timing, and power
 from Vivado reports. Use these numbers for reporting.
@@ -66,6 +88,7 @@ from Vivado reports. Use these numbers for reporting.
 Options:
   --csv   Output as CSV (tab-separated, for spreadsheet)
   --all   Report all projects that have completed Vivado implementation
+  --device  Board build to report (default zcu104), as given to run_xilinx.sh
 
 Examples:
   $0 nmnist_csnn_tiny_dsc_t10_c8_16_qat_ft_p0p1_opt2_dataflow
@@ -108,7 +131,8 @@ extract_one() {
     # The HLS csynth reports are not covered by find_rpt: their paths differ per
     # flow rather than only in the directory that holds the Vivado run.
     local proj_dir="${PROJECTS_DIR}/${proj}/xilinx"
-    local stream_dir="${PROJECTS_DIR}/${proj}/xilinx/streaming"
+    [[ "${BOARD_TAG:-zcu104}" == "zcu104" ]] || proj_dir="${PROJECTS_DIR}/${proj}/xilinx_${BOARD_TAG}"
+    local stream_dir="${proj_dir}/streaming"
 
     local util_rpt timing_rpt power_rpt hls_rpt
     util_rpt=$(find_rpt "$proj" utilization_placed)
@@ -133,11 +157,13 @@ extract_one() {
     # Fields (split on '|'): 1=empty 2=Name 3=Used 4=Fixed 5=Available 6=Util%
     local lut="-" lut_pct="-" ff="-" ff_pct="-" bram="-" bram_pct="-" dsp="-" dsp_pct="-"
     if [[ -n "$util_rpt" ]]; then
-        lut=$(_parse_util_line "$util_rpt" "CLB LUTs" 3)
-        lut_pct=$(_parse_util_line "$util_rpt" "CLB LUTs" 6)
+        local lut_name="CLB LUTs" ff_name="CLB Registers"
+        if ! grep -q "| CLB LUTs" "$util_rpt"; then lut_name="Slice LUTs"; ff_name="Slice Registers"; fi
+        lut=$(_parse_util_line "$util_rpt" "$lut_name" 3)
+        lut_pct=$(_parse_util_line "$util_rpt" "$lut_name" 6)
         # CLB Registers appears twice (section 1 and 2); use section 1 (first match)
-        ff=$(_parse_util_line "$util_rpt" "CLB Registers" 3)
-        ff_pct=$(_parse_util_line "$util_rpt" "CLB Registers" 6)
+        ff=$(_parse_util_line "$util_rpt" "$ff_name" 3)
+        ff_pct=$(_parse_util_line "$util_rpt" "$ff_name" 6)
         bram=$(_parse_util_line "$util_rpt" "Block RAM Tile" 3)
         bram_pct=$(_parse_util_line "$util_rpt" "Block RAM Tile" 6)
         dsp=$(_parse_util_line "$util_rpt" "DSPs" 3)
@@ -146,7 +172,7 @@ extract_one() {
 
     # Power (post-route)
     local pwr_total="-" pwr_dynamic="-" pwr_static="-"
-    local pwr_clocks="-" pwr_logic="-" pwr_signals="-" pwr_bram="-" pwr_dsp="-" pwr_ps8="-"
+    local pwr_clocks="-" pwr_logic="-" pwr_signals="-" pwr_bram="-" pwr_dsp="-" pwr_ps8="-" ps_label="PS8"
     local pwr_accel="-"
     if [[ -n "$power_rpt" ]]; then
         # Section 1: Summary
@@ -156,10 +182,14 @@ extract_one() {
         # Section 1.1: On-Chip Components
         pwr_clocks=$(_parse_power_onchip "$power_rpt" "| Clocks ")
         pwr_logic=$(_parse_power_onchip "$power_rpt" "| CLB Logic ")
+        [[ -n "$pwr_logic" ]] || pwr_logic=$(_parse_power_onchip "$power_rpt" "| Slice Logic ")
         pwr_signals=$(_parse_power_onchip "$power_rpt" "| Signals ")
         pwr_bram=$(_parse_power_onchip "$power_rpt" "| Block RAM ")
         pwr_dsp=$(_parse_power_onchip "$power_rpt" "| DSPs ")
         pwr_ps8=$(_parse_power_onchip "$power_rpt" "| PS8 ")
+        if [[ -z "$pwr_ps8" ]] && grep -q "| PS7 " "$power_rpt"; then
+            pwr_ps8=$(_parse_power_onchip "$power_rpt" "| PS7 "); ps_label="PS7"
+        fi
         # Section 3.1 hierarchy: accelerator IP power. Monolithic flow uses a
         # single inference_0 IP; streaming flow has multiple stage<i>_0 IPs, summed.
         pwr_accel=$(_parse_power_hierarchy "$power_rpt" "inference_0")
@@ -313,7 +343,7 @@ extract_one() {
             printf "  | %-18s | %7s W |\n" "Total On-Chip"    "$pwr_total"
             printf "  | %-18s | %7s W |\n" "Dynamic"          "$pwr_dynamic"
             printf "  | %-18s | %7s W |\n" "  Accelerator(PL)" "$pwr_accel"
-            printf "  | %-18s | %7s W |\n" "  PS8 (ARM)"       "$pwr_ps8"
+            printf "  | %-18s | %7s W |\n" "  ${ps_label} (ARM)"       "$pwr_ps8"
             printf "  | %-18s | %7s W |\n" "Static"           "$pwr_static"
             echo "  +--------------------+-----------+"
             printf "  | %-18s | %7s W |\n" "  Clocks"     "$pwr_clocks"

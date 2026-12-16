@@ -30,7 +30,7 @@ usage() {
 Usage:
   $PROG [sw|full|hw] --toml <config.toml> [options]
   $PROG [sw|full|hw] --custom <module.Class> --weights <pt> --project <name> --timestep <T> [options]
-  $PROG hw <project_name>
+  $PROG hw <project_name> [--device zcu104|pynq-z2]
 
 Stage (default: full):
   sw    train/standardize -> IR -> C++ -> GCC test
@@ -40,6 +40,8 @@ Stage (default: full):
 Model source (pick one; not needed for hw):
   --toml   <config.toml>                              config route
   --custom <module.Class> --weights <pt> --project <name> --timestep <T> [--input-shape C,H,W]
+
+Target board (full and hw): --device zcu104 (default) or pynq-z2.
 
 Other options (--config, --quant, --project, --sparse, --unroll, --dataflow, --dataset, ...) are
 forwarded to the route script.
@@ -61,10 +63,27 @@ case "${1:-}" in
     -h|--help)  usage; exit 0 ;;
 esac
 
+DEVICE_ARGS=()
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --device)
+            if [[ $# -lt 2 ]]; then echo "[Error] --device needs a value (zcu104 or pynq-z2)"; exit 1; fi
+            DEVICE_ARGS=(--device "$2"); shift 2 ;;
+        --device=*) DEVICE_ARGS=("$1"); shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+if [[ "$STAGE" == "sw" && ${#DEVICE_ARGS[@]} -gt 0 ]]; then
+    echo "[Error] --device applies to the full and hw stages only"
+    exit 1
+fi
+
 # hw: Xilinx only on an existing project
 if [[ "$STAGE" == "hw" ]]; then
     if [[ $# -lt 1 ]]; then echo "[Error] hw needs a project name"; usage; exit 1; fi
-    exec "${ROOT_DIR}/script/run_xilinx.sh" "$1"
+    exec "${ROOT_DIR}/script/run_xilinx.sh" "$1" ${DEVICE_ARGS[@]+"${DEVICE_ARGS[@]}"}
 fi
 
 # Detect model source; with --custom, --toml only supplies [codegen]
@@ -110,5 +129,5 @@ if [[ "$STAGE" == "full" ]]; then
         echo "[Error] .last_sw_project not found; the SW flow may have failed."
         exit 1
     fi
-    "${ROOT_DIR}/script/run_xilinx.sh" "$PROJ_NAME"
+    "${ROOT_DIR}/script/run_xilinx.sh" "$PROJ_NAME" ${DEVICE_ARGS[@]+"${DEVICE_ARGS[@]}"}
 fi
